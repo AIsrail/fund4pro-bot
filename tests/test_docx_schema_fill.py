@@ -202,9 +202,9 @@ def test_all_providers_down_rolls_back_history_and_flags_outage():
     async def none_turn(*a, **k):
         return None
 
-    saved = (agent_engine._anthropic_turn, agent_engine._chatgpt_turn,
+    saved = (agent_engine._nvidia_turn, agent_engine._chatgpt_turn,
              agent_engine._gemini_turn, agent_engine._deepseek_turn)
-    agent_engine._anthropic_turn = none_turn
+    agent_engine._nvidia_turn = none_turn
     agent_engine._chatgpt_client = agent_engine._fallback_client = agent_engine._deepseek_client = None
     agent_engine.config.ANTHROPIC_API_KEY = "x"
     try:
@@ -215,7 +215,7 @@ def test_all_providers_down_rolls_back_history_and_flags_outage():
         assert "потеряно" in result.reply
         print("OK: provider outage rolls back history and flags llm_unavailable")
     finally:
-        (agent_engine._anthropic_turn, agent_engine._chatgpt_turn,
+        (agent_engine._nvidia_turn, agent_engine._chatgpt_turn,
          agent_engine._gemini_turn, agent_engine._deepseek_turn) = saved
 
 

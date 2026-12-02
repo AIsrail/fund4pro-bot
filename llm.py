@@ -11,7 +11,6 @@ import logging
 import json
 import re
 
-from anthropic import AsyncAnthropic
 
 try:
     from openai import AsyncOpenAI
@@ -50,13 +49,20 @@ logger = logging.getLogger("fund4pro.llm")
 # используется внутри, SDK сам оборачивает float в свой Timeout-класс.
 _LLM_TIMEOUT = 60.0
 
-_client = AsyncAnthropic(api_key=config.ANTHROPIC_API_KEY, timeout=_LLM_TIMEOUT)
+# Claude (Anthropic) убран из фолбэка по запросу владельца (2026-12-02).
+# Порядок: NVIDIA NIM -> ChatGPT (OpenAI) -> Gemini -> DeepSeek (последним).
+_nvidia_client = None
+if getattr(config, "NVIDIA_API_KEY", None) and AsyncOpenAI is not None:
+    try:
+        _nvidia_client = AsyncOpenAI(
+            api_key=config.NVIDIA_API_KEY,
+            base_url="https://integrate.api.nvidia.com/v1",
+            timeout=_LLM_TIMEOUT,
+        )
+        logger.info("NVIDIA NIM client initialized successfully (model=%s)", config.NVIDIA_MODEL)
+    except Exception as _ne:
+        logger.warning("Failed to initialize NVIDIA client: %s", _ne)
 
-# Порядок фолбэка (по явному запросу пользователя, 2026-09-18): Anthropic ->
-# ChatGPT (OpenAI) -> Gemini -> DeepSeek последним. Раньше DeepSeek шёл вторым
-# и оказался наименее надёжным в следовании детальным инструкциям роадмапа
-# (см. комментарии в agent_engine.py про баги поведения бота) — теперь он
-# последний резерв, а не второй по важности провайдер.
 _chatgpt_client = None
 if getattr(config, "OPENAI_API_KEY", None) and AsyncOpenAI is not None:
     try:
@@ -89,6 +95,30 @@ if getattr(config, "DEEPSEEK_API_KEY", None) and AsyncOpenAI is not None:
     except Exception as _de:
         logger.warning("Failed to initialize DeepSeek client: %s", _de)
 
+
+_openrouter_client = None
+if getattr(config, "OPENROUTER_API_KEY", None) and AsyncOpenAI is not None:
+    try:
+        _openrouter_client = AsyncOpenAI(
+            api_key=config.OPENROUTER_API_KEY,
+            base_url="https://openrouter.ai/api/v1",
+            timeout=_LLM_TIMEOUT,
+        )
+        logger.info("OpenRouter client initialized (model=%s)", config.OPENROUTER_MODEL)
+    except Exception as _ore:
+        logger.warning("Failed to initialize OpenRouter client: %s", _ore)
+
+_xai_client = None
+if getattr(config, "XAI_API_KEY", None) and AsyncOpenAI is not None:
+    try:
+        _xai_client = AsyncOpenAI(
+            api_key=config.XAI_API_KEY,
+            base_url="https://api.x.ai/v1",
+            timeout=_LLM_TIMEOUT,
+        )
+        logger.info("xAI (Grok) client initialized (model=%s)", config.XAI_MODEL)
+    except Exception as _xe:
+        logger.warning("Failed to initialize xAI client: %s", _xe)
 
 # ---------------------------------------------------------------------------
 # Методология — полная версия по грантовому плейбуку (не конденсат)
@@ -368,10 +398,9 @@ async def call_fallback_llm(
     history: list[dict] | None = None,
     max_tokens: int = 2000,
 ) -> str:
-    """Резервная цепочка при отказе Anthropic — по явному запросу пользователя
-    (2026-09-18): ChatGPT (OpenAI) -> Gemini -> DeepSeek последним. DeepSeek
-    раньше шёл первым в этой цепочке и оказался наименее надёжным в
-    следовании детальным инструкциям роадмапа — теперь он последний резерв."""
+    """Резервная цепочка без Claude (2026-12-02):
+    NVIDIA -> OpenRouter -> DeepSeek -> ChatGPT -> Gemini -> xAI (Grok).
+    Провайдер без ключа пропускается; ошибка одного переходит к следующему."""
     effective_max_tokens = max(max_tokens, 200)
     messages = []
     if system_prompt.strip():
@@ -380,49 +409,33 @@ async def call_fallback_llm(
         messages.extend(history)
     messages.append({"role": "user", "content": user_message})
 
-    # 1) ChatGPT (OpenAI)
-    if _chatgpt_client:
+    chain = [
+        ("NVIDIA", _nvidia_client, lambda: config.NVIDIA_MODEL),
+        ("OpenRouter", _openrouter_client, lambda: config.OPENROUTER_MODEL),
+        ("DeepSeek", _deepseek_client, lambda: getattr(config, "DEEPSEEK_MODEL", "deepseek-chat")),
+        ("ChatGPT", _chatgpt_client, lambda: config.OPENAI_MODEL),
+        ("Gemini", _fallback_client, lambda: config.FALLBACK_LLM_MODEL),
+        ("xAI", _xai_client, lambda: config.XAI_MODEL),
+    ]
+    for name, client, model_of in chain:
+        if not client:
+            continue
+        model = model_of()
         try:
-            resp = await _openai_chat_completion(
-                _chatgpt_client,
-                model=config.OPENAI_MODEL,
-                messages=messages,
-                max_tokens=effective_max_tokens,
-            )
-            if resp.choices and resp.choices[0].message and resp.choices[0].message.content:
-                logger.info("Successfully received answer from ChatGPT (%s)", config.OPENAI_MODEL)
-                return resp.choices[0].message.content
-        except Exception as oa_err:
-            logger.warning("ChatGPT call failed: %s, falling back to Gemini", oa_err)
-
-    # 2) Gemini
-    if _fallback_client:
-        try:
-            resp = await _fallback_client.chat.completions.create(
-                model=config.FALLBACK_LLM_MODEL,
-                messages=messages,
-                max_tokens=effective_max_tokens,
-                extra_body={"reasoning_effort": "none"},
-            )
-            if resp.choices and resp.choices[0].message and resp.choices[0].message.content:
-                logger.info("Successfully received answer from Gemini (%s)", config.FALLBACK_LLM_MODEL)
-                return resp.choices[0].message.content or ""
-        except Exception as gem_err:
-            logger.warning("Gemini call failed: %s, falling back to DeepSeek", gem_err)
-
-    # 3) DeepSeek — последний резерв
-    if _deepseek_client:
-        try:
-            resp = await _deepseek_client.chat.completions.create(
-                model=getattr(config, "DEEPSEEK_MODEL", "deepseek-chat"),
-                messages=messages,
-                max_tokens=effective_max_tokens,
-            )
-            if resp.choices and resp.choices[0].message:
-                return resp.choices[0].message.content or ""
-        except Exception as ds_err:
-            logger.error("DeepSeek (last resort) also failed: %s", ds_err)
-
+            kwargs = {"model": model, "messages": messages, "max_tokens": effective_max_tokens}
+            if name == "Gemini":
+                kwargs["extra_body"] = {"reasoning_effort": "none"}
+            if name == "ChatGPT":
+                resp = await _openai_chat_completion(client, **kwargs)
+            else:
+                resp = await client.chat.completions.create(**kwargs)
+            text = resp.choices[0].message.content if resp.choices and resp.choices[0].message else None
+            if text:
+                logger.info("Successfully received answer from %s (%s)", name, model)
+                return text
+            logger.warning("%s returned empty text, trying next provider", name)
+        except Exception as err:
+            logger.warning("%s call failed: %s, trying next provider", name, err)
     return ""
 
 
@@ -438,30 +451,8 @@ async def call_claude(
     # prefer_anthropic сохранён как параметр (используется во всех реальных
     # вызовах документо-генерации) для обратной совместимости сигнатуры, но
     # больше не меняет порядок — Anthropic теперь первый безусловно.
-    async def _try_anthropic() -> str:
-        if not config.ANTHROPIC_API_KEY:
-            return ""
-        try:
-            messages = (history or []) + [{"role": "user", "content": user_message}]
-            response = await _client.messages.create(
-                model=config.LLM_MODEL,
-                max_tokens=max_tokens,
-                system=system_prompt,
-                messages=messages,
-            )
-            text = "".join(block.text for block in response.content if block.type == "text")
-            if not text.strip():
-                logger.warning(
-                    "call_claude(Anthropic) got empty text: stop_reason=%s, system_len=%d, user_len=%d, max_tokens=%d",
-                    getattr(response, "stop_reason", "?"), len(system_prompt), len(user_message), max_tokens,
-                )
-            return text
-        except Exception as exc:
-            logger.warning("Anthropic call failed: %s (%s)", type(exc).__name__, exc)
-            return ""
-
     async def _try_fallback_chain() -> str:
-        if not (_chatgpt_client or _fallback_client or _deepseek_client):
+        if not (_nvidia_client or _openrouter_client or _chatgpt_client or _fallback_client or _deepseek_client or _xai_client):
             return ""
         try:
             return await call_fallback_llm(
@@ -469,10 +460,10 @@ async def call_claude(
                 history=history, max_tokens=max_tokens,
             )
         except Exception as exc:
-            logger.warning("Fallback chain (ChatGPT/Gemini/DeepSeek) failed: %s (%s)", type(exc).__name__, exc)
+            logger.warning("Fallback chain (NVIDIA/ChatGPT/Gemini/DeepSeek) failed: %s (%s)", type(exc).__name__, exc)
             return ""
 
-    order = (_try_anthropic, _try_fallback_chain)
+    order = (_try_fallback_chain,)
 
     last_exc: Exception | None = None
     for attempt in order:
@@ -603,53 +594,10 @@ async def web_search_and_summarize(query: str, context: str = "") -> tuple[str, 
 
     Возвращает (текст_с_ответом, [{"title","url"}, ...]) — пустая строка и
     пустой список, если поиск не дал результата или Anthropic недоступен."""
-    if not config.ANTHROPIC_API_KEY:
-        return "", []
-
-    system_prompt = (
-        "Ты — ассистент, который ищет РЕАЛЬНЫЕ, актуальные факты/цифры в "
-        "открытом интернете по конкретному запросу для грантовой заявки. "
-        "Используй инструмент веб-поиска (можно несколько запросов, если "
-        "первый не дал релевантного). В ответе — только конкретные найденные "
-        "факты/цифры с указанием источника (название + что именно там "
-        "написано), без домыслов и оценок от себя. Если после поиска "
-        "релевантных данных по существу вопроса НЕ нашлось — прямо напиши "
-        "'Живых данных по этому запросу не нашлось', НЕ придумывай "
-        "правдоподобную цифру и не подменяй запрошенное общими сведениями "
-        "не по теме."
-    )
-    user_message = query if not context else f"{query}\n\nКонтекст проекта: {context}"
-
-    try:
-        response = await _client.messages.create(
-            model=config.LLM_MODEL,
-            max_tokens=1500,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_message}],
-            tools=[{"type": "web_search_20260209", "name": "web_search", "max_uses": 3}],
-        )
-    except Exception as exc:
-        logger.warning("web_search_and_summarize: call failed: %s: %s", type(exc).__name__, exc)
-        return "", []
-
-    text_parts = []
-    sources: list[dict] = []
-    for block in response.content:
-        if block.type == "text":
-            text_parts.append(block.text)
-        elif block.type == "web_search_tool_result":
-            content = block.content
-            if isinstance(content, list):  # успех — список web_search_result; объект content означает ошибку инструмента
-                for item in content:
-                    url = getattr(item, "url", None)
-                    title = getattr(item, "title", None)
-                    if url:
-                        sources.append({"title": title or url, "url": url})
-
-    summary = "\n".join(text_parts).strip()
-    if "живых данных" in summary.lower() and "не нашл" in summary.lower():
-        return "", []  # честное "не нашёл" от модели — не показываем как найденный результат
-    return summary, sources
+    # Веб-поиск был серверным инструментом Claude (Anthropic). Claude убран из
+    # цепочки (2026-12-02), у NVIDIA/ChatGPT/Gemini/DeepSeek такого нет —
+    # вызывающий код падает на обычный скрейпинг (data_search.py).
+    return "", []
 
 
 async def generate_ideas(org_info: str, donor_info: str, flow: str, donor_forms_text: str = "") -> tuple[str, list[str]]:

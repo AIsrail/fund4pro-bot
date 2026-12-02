@@ -18,7 +18,7 @@ import billing
 import config
 from agent_roadmap import build_lite_system_prompt, build_system_prompt
 from agent_tools import TOOLS_OPENAI, to_anthropic_tools
-from llm import _client, _chatgpt_client, _deepseek_client, _fallback_client
+from llm import _nvidia_client, _openrouter_client, _xai_client, _chatgpt_client, _deepseek_client, _fallback_client
 
 logger = logging.getLogger("fund4pro.agent_engine")
 
@@ -606,37 +606,6 @@ async def _execute_tool(name: str, args: dict, session: dict) -> str:
     return f"Неизвестный инструмент: {name}"
 
 
-async def _anthropic_turn(system_prompt: str, messages: list[dict]) -> dict | None:
-    """Один вызов Anthropic messages.create с tools. Возвращает
-    {"text": str, "tool_calls": [{"id","name","input"}], "raw_content": [...]}
-    или None при неисправимой ошибке (вызывающий код переключится на fallback)."""
-    try:
-        response = await _client.messages.create(
-            model=config.LLM_MODEL,
-            max_tokens=4000,
-            system=system_prompt,
-            messages=messages,
-            tools=to_anthropic_tools(TOOLS_OPENAI),
-        )
-    except Exception as exc:
-        logger.warning("Anthropic agent turn failed: %s: %s", type(exc).__name__, exc)
-        return None
-
-    text_parts = []
-    tool_calls = []
-    for block in response.content:
-        if block.type == "text":
-            text_parts.append(block.text)
-        elif block.type == "tool_use":
-            tool_calls.append({"id": block.id, "name": block.name, "input": block.input})
-    return {
-        "text": "\n".join(text_parts).strip(),
-        "tool_calls": tool_calls,
-        "raw_content": [b.model_dump() for b in response.content],
-        "stop_reason": response.stop_reason,
-    }
-
-
 async def _chatgpt_turn(system_prompt: str, messages: list[dict]) -> dict | None:
     """Один вызов ChatGPT/OpenAI (нативный tool calling — TOOLS_OPENAI уже в
     нужном формате, конвертация не нужна, в отличие от Anthropic-ветки)."""
@@ -713,6 +682,99 @@ async def _gemini_turn(system_prompt: str, messages: list[dict]) -> dict | None:
         }
     except Exception as exc:
         logger.warning("Gemini agent turn failed: %s: %s", type(exc).__name__, exc)
+        return None
+
+
+async def _nvidia_turn(system_prompt: str, messages: list[dict]) -> dict | None:
+    """Один вызов NVIDIA NIM (OpenAI-совместимый tool calling). Claude убран из цепочки."""
+    if not _nvidia_client:
+        return None
+    try:
+        oa_messages = [{"role": "system", "content": system_prompt}] + messages
+        resp = await _nvidia_client.chat.completions.create(
+            model=config.NVIDIA_MODEL,
+            messages=oa_messages,
+            tools=TOOLS_OPENAI,
+            max_tokens=4000,
+        )
+        msg = resp.choices[0].message
+        tool_calls = []
+        if msg.tool_calls:
+            for tc in msg.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments)
+                except Exception:
+                    args = {}
+                tool_calls.append({"id": tc.id, "name": tc.function.name, "input": args})
+        return {
+            "text": (msg.content or "").strip(),
+            "tool_calls": tool_calls,
+            "raw_message": msg,
+        }
+    except Exception as exc:
+        logger.warning("NVIDIA agent turn failed: %s: %s", type(exc).__name__, exc)
+        return None
+
+
+async def _openrouter_turn(system_prompt: str, messages: list[dict]) -> dict | None:
+    """Один вызов OpenRouter (OpenAI-совместимый tool calling). Claude убран из цепочки."""
+    if not _openrouter_client:
+        return None
+    try:
+        oa_messages = [{"role": "system", "content": system_prompt}] + messages
+        resp = await _openrouter_client.chat.completions.create(
+            model=config.OPENROUTER_MODEL,
+            messages=oa_messages,
+            tools=TOOLS_OPENAI,
+            max_tokens=4000,
+        )
+        msg = resp.choices[0].message
+        tool_calls = []
+        if msg.tool_calls:
+            for tc in msg.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments)
+                except Exception:
+                    args = {}
+                tool_calls.append({"id": tc.id, "name": tc.function.name, "input": args})
+        return {
+            "text": (msg.content or "").strip(),
+            "tool_calls": tool_calls,
+            "raw_message": msg,
+        }
+    except Exception as exc:
+        logger.warning("OpenRouter agent turn failed: %s: %s", type(exc).__name__, exc)
+        return None
+
+
+async def _xai_turn(system_prompt: str, messages: list[dict]) -> dict | None:
+    """Один вызов xAI (OpenAI-совместимый tool calling). Claude убран из цепочки."""
+    if not _xai_client:
+        return None
+    try:
+        oa_messages = [{"role": "system", "content": system_prompt}] + messages
+        resp = await _xai_client.chat.completions.create(
+            model=config.XAI_MODEL,
+            messages=oa_messages,
+            tools=TOOLS_OPENAI,
+            max_tokens=4000,
+        )
+        msg = resp.choices[0].message
+        tool_calls = []
+        if msg.tool_calls:
+            for tc in msg.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments)
+                except Exception:
+                    args = {}
+                tool_calls.append({"id": tc.id, "name": tc.function.name, "input": args})
+        return {
+            "text": (msg.content or "").strip(),
+            "tool_calls": tool_calls,
+            "raw_message": msg,
+        }
+    except Exception as exc:
+        logger.warning("xAI agent turn failed: %s: %s", type(exc).__name__, exc)
         return None
 
 
@@ -1192,19 +1254,20 @@ async def run_agent_turn(session: dict, user_text: str) -> AgentTurnResult:
         # неделю (переспрашивает факты, не те кнопки, обрывается без
         # продолжения, путает шаги) обнаруживались именно на DeepSeek — он не
         # так надёжно следует детальным инструкциям роадмапа, как Claude.
-        # Порядок фолбэка (по явному запросу пользователя, 2026-09-18):
-        # Anthropic -> ChatGPT -> Gemini -> DeepSeek последним — тот же
-        # порядок, что и в llm.call_claude/call_fallback_llm.
+        # Порядок фолбэка без Claude (по запросу владельца, 2026-12-02):
+        # NVIDIA -> OpenRouter -> DeepSeek -> ChatGPT -> Gemini -> xAI.
         turn = None
-        if config.ANTHROPIC_API_KEY:
-            anthropic_messages = _openai_history_to_anthropic(history)
-            turn = await _anthropic_turn(system_prompt, anthropic_messages)
+        turn = await _nvidia_turn(lite_prompt, history)
+        if turn is None:
+            turn = await _openrouter_turn(lite_prompt, history)
+        if turn is None and _deepseek_client:
+            turn = await _deepseek_turn(lite_prompt, history)
         if turn is None and _chatgpt_client:
             turn = await _chatgpt_turn(system_prompt, history)
         if turn is None and _fallback_client:
             turn = await _gemini_turn(lite_prompt, history)
-        if turn is None and _deepseek_client:
-            turn = await _deepseek_turn(lite_prompt, history)
+        if turn is None:
+            turn = await _xai_turn(lite_prompt, history)
         if turn is None:
             del history[min(history_rollback_len, len(history)):]
             return AgentTurnResult(

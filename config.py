@@ -12,6 +12,15 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 FALLBACK_LLM_MODEL = os.environ.get("FALLBACK_LLM_MODEL", "gemini-2.5-flash")
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
 DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+# NVIDIA NIM (build.nvidia.com): OpenAI-совместимый API, ключ nvapi-...
+NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "")
+NVIDIA_MODEL = os.environ.get("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct")
+# OpenRouter: один ключ ко многим моделям; openrouter/free сам выбирает бесплатную.
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openrouter/free")
+# xAI (Grok): OpenAI-совместимый API.
+XAI_API_KEY = os.environ.get("XAI_API_KEY", "")
+XAI_MODEL = os.environ.get("XAI_MODEL", "grok-3-mini")
 
 # Модель для генерации контента. См. product-self-knowledge, если понадобится
 # свериться с актуальным списком моделей перед деплоем.
