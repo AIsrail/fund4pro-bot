@@ -600,10 +600,34 @@ async def _execute_tool(name: str, args: dict, session: dict) -> str:
             o for o in options
             if not any(marker in o.lower() for marker in _internal_field_markers)
         ]
-        session["_pending_quick_replies"] = options[:4]
+        options = _clean_quick_options(options)
+        session["_pending_quick_replies"] = options
         return "Кнопки с вариантами ответа будут показаны под твоим сообщением."
 
     return f"Неизвестный инструмент: {name}"
+
+
+def _clean_quick_options(options: list[str], limit: int = 4) -> list[str]:
+    """Кнопки под сообщением — короткие варианты ВЫБОРА, а не куски вопроса.
+    РЕАЛЬНАЯ ЖАЛОБА: модель передавала во'кнопки' фразы-вопросы ("Расскажите,
+    на какой конкурс мы подаём…"), и они обрезались до бессмысленных
+    подписей. Убираем нумерацию, вопросы, слишком длинные и повторные строки."""
+    import re as _re
+    cleaned: list[str] = []
+    for raw in options:
+        opt = _re.sub(r"^\s*\d+[\.\)]\s*", "", str(raw)).strip()
+        if not opt or "?" in opt or len(opt) > 40:
+            continue
+        # Кнопка — существительное-вариант, а не фрагмент фразы: без строчной
+        # буквы в начале ("к какому донору…") и без команды ("Расскажите…").
+        if opt[0].islower() or _re.match(
+            r"(?i)(расскажите|отправьте|напишите|укажите|выберите|опишите|сообщите|подскажите)\b", opt
+        ):
+            continue
+        if opt.lower() in (c.lower() for c in cleaned):
+            continue
+        cleaned.append(opt)
+    return cleaned[:limit]
 
 
 async def _chatgpt_turn(system_prompt: str, messages: list[dict]) -> dict | None:
