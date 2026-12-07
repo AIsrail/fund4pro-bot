@@ -100,7 +100,7 @@ async def main():
 
     if not config.BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN не задан (переменная окружения)")
-    if not any((config.NVIDIA_API_KEY, config.OPENROUTER_API_KEY, config.XAI_API_KEY, config.OPENAI_API_KEY, config.GEMINI_API_KEY, config.DEEPSEEK_API_KEY)):
+    if not any((config.NVIDIA_API_KEY, config.OPENROUTER_API_KEY, config.XAI_API_KEY, config.OPENAI_API_KEY, config.GEMINI_API_KEY, config.DEEPSEEK_API_KEY, config.GROQ_API_KEY)):
         raise RuntimeError("Не задан ни один ключ модели (NVIDIA/OPENAI/GEMINI/DEEPSEEK) — нужен хотя бы один провайдер")
     if config.PAYMENT_ENABLED and not config.PROVIDER_TOKEN:
         logging.warning(

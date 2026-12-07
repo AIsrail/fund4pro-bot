@@ -21,6 +21,9 @@ OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openrouter/free")
 # xAI (Grok): OpenAI-совместимый API.
 XAI_API_KEY = os.environ.get("XAI_API_KEY", "")
 XAI_MODEL = os.environ.get("XAI_MODEL", "grok-3-mini")
+# Groq: бесплатный тариф без карты, OpenAI-совместимый API (замена DeepSeek в фолбэке).
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 # Модель для генерации контента. См. product-self-knowledge, если понадобится
 # свериться с актуальным списком моделей перед деплоем.

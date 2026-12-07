@@ -18,7 +18,7 @@ import billing
 import config
 from agent_roadmap import build_lite_system_prompt, build_system_prompt
 from agent_tools import TOOLS_OPENAI, to_anthropic_tools
-from llm import _nvidia_client, _openrouter_client, _xai_client, _chatgpt_client, _deepseek_client, _fallback_client
+from llm import _nvidia_client, _openrouter_client, _groq_client, _xai_client, _chatgpt_client, _deepseek_client, _fallback_client
 
 logger = logging.getLogger("fund4pro.agent_engine")
 
@@ -771,6 +771,37 @@ async def _openrouter_turn(system_prompt: str, messages: list[dict]) -> dict | N
         return None
 
 
+async def _groq_turn(system_prompt: str, messages: list[dict]) -> dict | None:
+    """Один вызов Groq (бесплатный тариф, OpenAI-совместимый tool calling)."""
+    if not _groq_client:
+        return None
+    try:
+        oa_messages = [{"role": "system", "content": system_prompt}] + messages
+        resp = await _groq_client.chat.completions.create(
+            model=config.GROQ_MODEL,
+            messages=oa_messages,
+            tools=TOOLS_OPENAI,
+            max_tokens=4000,
+        )
+        msg = resp.choices[0].message
+        tool_calls = []
+        if msg.tool_calls:
+            for tc in msg.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments)
+                except Exception:
+                    args = {}
+                tool_calls.append({"id": tc.id, "name": tc.function.name, "input": args})
+        return {
+            "text": (msg.content or "").strip(),
+            "tool_calls": tool_calls,
+            "raw_message": msg,
+        }
+    except Exception as exc:
+        logger.warning("Groq agent turn failed: %s: %s", type(exc).__name__, exc)
+        return None
+
+
 async def _xai_turn(system_prompt: str, messages: list[dict]) -> dict | None:
     """Один вызов xAI (OpenAI-совместимый tool calling). Claude убран из цепочки."""
     if not _xai_client:
@@ -1278,14 +1309,17 @@ async def run_agent_turn(session: dict, user_text: str) -> AgentTurnResult:
         # неделю (переспрашивает факты, не те кнопки, обрывается без
         # продолжения, путает шаги) обнаруживались именно на DeepSeek — он не
         # так надёжно следует детальным инструкциям роадмапа, как Claude.
-        # Порядок фолбэка без Claude (по запросу владельца, 2026-12-02):
-        # NVIDIA -> OpenRouter -> DeepSeek -> ChatGPT -> Gemini -> xAI.
+        # Порядок фолбэка без Claude (по запросу владельца, 2026-12-07):
+        # DeepSeek -> NVIDIA -> OpenRouter -> Groq -> ChatGPT -> Gemini -> xAI.
         turn = None
-        turn = await _nvidia_turn(lite_prompt, history)
+        if _deepseek_client:
+            turn = await _deepseek_turn(lite_prompt, history)
+        if turn is None:
+            turn = await _nvidia_turn(lite_prompt, history)
         if turn is None:
             turn = await _openrouter_turn(lite_prompt, history)
-        if turn is None and _deepseek_client:
-            turn = await _deepseek_turn(lite_prompt, history)
+        if turn is None and _groq_client:
+            turn = await _groq_turn(lite_prompt, history)
         if turn is None and _chatgpt_client:
             turn = await _chatgpt_turn(system_prompt, history)
         if turn is None and _fallback_client:

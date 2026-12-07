@@ -96,6 +96,19 @@ if getattr(config, "DEEPSEEK_API_KEY", None) and AsyncOpenAI is not None:
         logger.warning("Failed to initialize DeepSeek client: %s", _de)
 
 
+_groq_client = None
+if getattr(config, "GROQ_API_KEY", None) and AsyncOpenAI is not None:
+    try:
+        _groq_client = AsyncOpenAI(
+            api_key=config.GROQ_API_KEY,
+            base_url="https://api.groq.com/openai/v1",
+            timeout=_LLM_TIMEOUT,
+        )
+        logger.info("Groq client initialized (model=%s)", config.GROQ_MODEL)
+    except Exception as _gqe:
+        logger.warning("Failed to initialize Groq client: %s", _gqe)
+
+
 _openrouter_client = None
 if getattr(config, "OPENROUTER_API_KEY", None) and AsyncOpenAI is not None:
     try:
@@ -412,6 +425,7 @@ async def call_fallback_llm(
     chain = [
         ("NVIDIA", _nvidia_client, lambda: config.NVIDIA_MODEL),
         ("OpenRouter", _openrouter_client, lambda: config.OPENROUTER_MODEL),
+        ("Groq", _groq_client, lambda: config.GROQ_MODEL),
         ("DeepSeek", _deepseek_client, lambda: getattr(config, "DEEPSEEK_MODEL", "deepseek-chat")),
         ("ChatGPT", _chatgpt_client, lambda: config.OPENAI_MODEL),
         ("Gemini", _fallback_client, lambda: config.FALLBACK_LLM_MODEL),
